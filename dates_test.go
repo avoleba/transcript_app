@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -59,12 +60,23 @@ func TestSortTasksByDate(t *testing.T) {
 	}
 }
 
+func TestTaskUnmarshalBoolDeadline(t *testing.T) {
+	var task Task
+	if err := json.Unmarshal([]byte(`{"description":"Проверить логи","deadline":false,"assignee":null}`), &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Deadline != "" || task.Assignee != "" {
+		t.Fatalf("got deadline=%q assignee=%q", task.Deadline, task.Assignee)
+	}
+}
+
 func TestNormalizeTaskDates(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	tasks := []Task{
 		{Description: "a", Deadline: "пятница"},
 		{Description: "b", Deadline: "25.12", DeadlineDate: "not-a-date"},
 		{Description: "c", DeadlineDate: "2026-12-22"},
+		{Description: "d", Deadline: "к пятнице", DeadlineDate: "2026-12-24"},
 	}
 	normalizeTaskDates(tasks, now)
 	if tasks[0].DeadlineDate != "2026-12-25" {
@@ -75,5 +87,8 @@ func TestNormalizeTaskDates(t *testing.T) {
 	}
 	if tasks[2].DeadlineDate != "2026-12-22" {
 		t.Errorf("iso kept: %s", tasks[2].DeadlineDate)
+	}
+	if tasks[3].DeadlineDate != "2026-12-25" {
+		t.Errorf("friday phrase wins over wrong iso: %s", tasks[3].DeadlineDate)
 	}
 }

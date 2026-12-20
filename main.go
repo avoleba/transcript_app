@@ -33,17 +33,38 @@ type response struct {
 }
 
 type Task struct {
-	Description  string `json:"description"`
-	Assignee     string `json:"assignee,omitempty"`
-	Deadline     string `json:"deadline,omitempty"`
-	DeadlineDate string `json:"deadline_date,omitempty"`
+	Description  string     `json:"description"`
+	Assignee     flexString `json:"assignee,omitempty"`
+	Deadline     flexString `json:"deadline,omitempty"`
+	DeadlineDate flexString `json:"deadline_date,omitempty"`
+}
+
+// flexString accepts a string, null, or bool from the model.
+type flexString string
+
+func (s flexString) MarshalJSON() ([]byte, error) {
+	return json.Marshal(string(s))
+}
+
+func (s *flexString) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" || string(data) == "false" || string(data) == "true" {
+		*s = ""
+		return nil
+	}
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return err
+	}
+	*s = flexString(strings.TrimSpace(text))
+	return nil
 }
 
 type openAIRequest struct {
-	Model          string            `json:"model"`
-	Messages       []message         `json:"messages"`
-	Temperature    float64           `json:"temperature"`
-	ResponseFormat map[string]string `json:"response_format"`
+	Model          string    `json:"model"`
+	Messages       []message `json:"messages"`
+	Temperature    float64   `json:"temperature"`
+	ResponseFormat any       `json:"response_format"`
 }
 type message struct {
 	Role    string `json:"role"`
@@ -120,39 +141,34 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 		baseURL = "https://api.groq.com/openai/v1"
 	}
 	today := nowMoscow().Format("2006-01-02")
-	prompt := `Сегодняшняя дата: ` + today + `. Подготовь краткое резюме встречи и список конкретных задач. Используй только сведения из расшифровки. Не придумывай ответственных и сроки: указывай их только если они прямо названы. Если срок назван, по возможности укажи deadline_date в формате YYYY-MM-DD. Если задач не обсуждали, верни пустой массив tasks. Верни строго JSON с полями summary (строка) и tasks (массив объектов description, assignee, deadline, deadline_date). Пиши по-русски.`
-	body, err := json.Marshal(openAIRequest{Model: model, Temperature: 0.2, ResponseFormat: map[string]string{"type": "json_object"}, Messages: []message{{"system", prompt}, {"user", transcript}}})
+	prompt := `Сегодняшняя дата: ` + today + `. Подготовь краткое резюме встречи и список конкретных задач. Используй только сведения из расшифровки.
+
+Правила:
+- description — что нужно сделать, в инфинитиве и с заглавной буквы: «Подготовить макет», а не «подготовим макет» и не «Аня подготовит макет».
+- assignee указывай, если исполнитель назван по имени или если говорящий берёт задачу на себя: «я сделаю», «обновлю», «подготовим», «возьму». Тогда assignee — имя этого говорящего из реплики. Если исполнитель неясен, поле не заполняй.
+- deadline указывай только если срок назван. Фразы вроде «без срока» значат, что deadline и deadline_date заполнять не нужно.
+- deadline_date — срок в формате YYYY-MM-DD, если его можно вычислить от сегодняшней даты.
+- Не выдумывай задачи, людей и сроки.
+
+Если задач не обсуждали, верни пустой массив tasks. Верни строго JSON с полями summary (строка) и tasks (массив объектов description, assignee, deadline, deadline_date). Пиши по-русски.`
+	payload := openAIRequest{
+		Model:          model,
+		Temperature:    0,
+		ResponseFormat: meetingNotesSchema(),
+		Messages:       []message{{"system", prompt}, {"user", transcript}},
+	}
+	content, err := completeJSON(ctx, key, baseURL, payload)
 	if err != nil {
-		return response{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return response{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 85 * time.Second}
-	res, err := client.Do(req)
-	if err != nil {
-		return response{}, err
-	}
-	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
-	if err != nil {
-		return response{}, err
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return response{}, fmt.Errorf("provider returned %s", res.Status)
-	}
-	var envelope openAIResponse
-	if err = json.Unmarshal(data, &envelope); err != nil {
-		return response{}, err
-	}
-	if len(envelope.Choices) == 0 {
-		return response{}, errors.New("empty model response")
+		// JSON mode on Groq can fail once with 400 json_validate_failed; retry usually succeeds.
+		if strings.Contains(err.Error(), "400") {
+			content, err = completeJSON(ctx, key, baseURL, payload)
+		}
+		if err != nil {
+			return response{}, err
+		}
 	}
 	var out response
-	if err = json.Unmarshal([]byte(envelope.Choices[0].Message.Content), &out); err != nil {
+	if err = json.Unmarshal([]byte(content), &out); err != nil {
 		return response{}, err
 	}
 	if strings.TrimSpace(out.Summary) == "" {
@@ -165,6 +181,70 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 	normalizeTaskDates(out.Tasks, now)
 	sortTasksByDate(out.Tasks)
 	return out, nil
+}
+
+func meetingNotesSchema() map[string]any {
+	task := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"description", "assignee", "deadline", "deadline_date"},
+		"properties": map[string]any{
+			"description":   map[string]any{"type": "string"},
+			"assignee":      map[string]any{"type": []string{"string", "null"}},
+			"deadline":      map[string]any{"type": []string{"string", "null"}},
+			"deadline_date": map[string]any{"type": []string{"string", "null"}},
+		},
+	}
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "meeting_notes",
+			"strict": true,
+			"schema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"summary", "tasks"},
+				"properties": map[string]any{
+					"summary": map[string]any{"type": "string"},
+					"tasks":   map[string]any{"type": "array", "items": task},
+				},
+			},
+		},
+	}
+}
+
+func completeJSON(ctx context.Context, key, baseURL string, payload openAIRequest) (string, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 85 * time.Second}
+	res, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return "", fmt.Errorf("provider returned %s: %s", res.Status, strings.TrimSpace(string(data)))
+	}
+	var envelope openAIResponse
+	if err = json.Unmarshal(data, &envelope); err != nil {
+		return "", err
+	}
+	if len(envelope.Choices) == 0 {
+		return "", errors.New("empty model response")
+	}
+	return envelope.Choices[0].Message.Content, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -195,12 +275,17 @@ func nowMoscow() time.Time {
 
 func normalizeTaskDates(tasks []Task, now time.Time) {
 	for i := range tasks {
-		if d, ok := parseISODate(tasks[i].DeadlineDate); ok {
-			tasks[i].DeadlineDate = d.Format("2006-01-02")
+		// Prefer the phrase from the transcript: the model can invent a wrong ISO date.
+		if d, ok := parseDeadline(string(tasks[i].Deadline), now); ok {
+			tasks[i].DeadlineDate = flexString(d.Format("2006-01-02"))
 			continue
 		}
-		if d, ok := parseDeadline(tasks[i].Deadline, now); ok {
-			tasks[i].DeadlineDate = d.Format("2006-01-02")
+		if d, ok := parseISODate(string(tasks[i].DeadlineDate)); ok {
+			tasks[i].DeadlineDate = flexString(d.Format("2006-01-02"))
+			continue
+		}
+		if d, ok := parseDeadline(string(tasks[i].DeadlineDate), now); ok {
+			tasks[i].DeadlineDate = flexString(d.Format("2006-01-02"))
 			continue
 		}
 		tasks[i].DeadlineDate = ""
