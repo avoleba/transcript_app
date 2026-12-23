@@ -3,11 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -20,8 +21,8 @@ import (
 	_ "time/tzdata"
 )
 
-//go:embed static/index.html
-var indexHTML []byte
+//go:embed all:static
+var staticFS embed.FS
 
 type request struct {
 	Transcript string `json:"transcript"`
@@ -61,10 +62,12 @@ func (s *flexString) UnmarshalJSON(data []byte) error {
 }
 
 type openAIRequest struct {
-	Model          string    `json:"model"`
-	Messages       []message `json:"messages"`
-	Temperature    float64   `json:"temperature"`
-	ResponseFormat any       `json:"response_format"`
+	Model           string    `json:"model"`
+	Messages        []message `json:"messages"`
+	Temperature     float64   `json:"temperature"`
+	MaxTokens       int       `json:"max_tokens,omitempty"`
+	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
+	ResponseFormat  any       `json:"response_format"`
 }
 type message struct {
 	Role    string `json:"role"`
@@ -77,11 +80,12 @@ type openAIResponse struct {
 }
 
 func main() {
+	staticRoot, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		log.Fatal(err)
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(indexHTML)
-	})
+	mux.Handle("GET /", http.FileServer(http.FS(staticRoot)))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -125,7 +129,11 @@ func summarize(w http.ResponseWriter, r *http.Request) {
 	out, err := generate(ctx, key, in.Transcript)
 	if err != nil {
 		log.Printf("summarization failed: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Не удалось обработать встречу. Попробуйте ещё раз."})
+		msg := "Не удалось обработать встречу. Попробуйте ещё раз."
+		if strings.Contains(err.Error(), "429") {
+			msg = "Лимит бесплатных запросов на эту минуту исчерпан. Подождите около 20 секунд и попробуйте ещё раз."
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": msg})
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -154,21 +162,35 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 	payload := openAIRequest{
 		Model:          model,
 		Temperature:    0,
+		MaxTokens:      2048,
 		ResponseFormat: meetingNotesSchema(),
 		Messages:       []message{{"system", prompt}, {"user", transcript}},
 	}
+	if strings.Contains(model, "gpt-oss") {
+		// gpt-oss is a reasoning model: thinking tokens count toward max_tokens.
+		// Low effort leaves room for the JSON answer and avoids empty completions.
+		payload.ReasoningEffort = "low"
+	}
 	content, err := completeJSON(ctx, key, baseURL, payload)
+	if err != nil && isJSONValidateError(err) {
+		content, err = completeJSON(ctx, key, baseURL, payload)
+	}
+	if err != nil && isJSONValidateError(err) {
+		fallback := payload
+		fallback.ResponseFormat = map[string]string{"type": "json_object"}
+		content, err = completeJSON(ctx, key, baseURL, fallback)
+	}
+	if err != nil && strings.Contains(err.Error(), "429") {
+		if waitErr := waitForRetry(ctx, retryDelay(err)); waitErr != nil {
+			return response{}, waitErr
+		}
+		content, err = completeJSON(ctx, key, baseURL, payload)
+	}
 	if err != nil {
-		// JSON mode on Groq can fail once with 400 json_validate_failed; retry usually succeeds.
-		if strings.Contains(err.Error(), "400") {
-			content, err = completeJSON(ctx, key, baseURL, payload)
-		}
-		if err != nil {
-			return response{}, err
-		}
+		return response{}, err
 	}
 	var out response
-	if err = json.Unmarshal([]byte(content), &out); err != nil {
+	if err = json.Unmarshal([]byte(extractJSONObject(content)), &out); err != nil {
 		return response{}, err
 	}
 	if strings.TrimSpace(out.Summary) == "" {
@@ -244,7 +266,65 @@ func completeJSON(ctx context.Context, key, baseURL string, payload openAIReques
 	if len(envelope.Choices) == 0 {
 		return "", errors.New("empty model response")
 	}
-	return envelope.Choices[0].Message.Content, nil
+	content := strings.TrimSpace(envelope.Choices[0].Message.Content)
+	if content == "" {
+		return "", errors.New("empty model response")
+	}
+	return content, nil
+}
+
+func isJSONValidateError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "400") || strings.Contains(msg, "json_validate_failed")
+}
+
+func extractJSONObject(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		s = strings.TrimPrefix(s, "```json")
+		s = strings.TrimPrefix(s, "```")
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+		s = strings.TrimSpace(s)
+	}
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start >= 0 && end > start {
+		return s[start : end+1]
+	}
+	return s
+}
+
+func retryDelay(err error) time.Duration {
+	const fallback = 20 * time.Second
+	msg := err.Error()
+	_, after, ok := strings.Cut(msg, "try again in ")
+	if !ok {
+		return fallback
+	}
+	num := after
+	if i := strings.IndexAny(num, "sS "); i >= 0 {
+		num = num[:i]
+	}
+	seconds, parseErr := strconv.ParseFloat(strings.TrimSpace(num), 64)
+	if parseErr != nil || seconds <= 0 {
+		return fallback
+	}
+	delay := time.Duration((seconds + 0.5) * float64(time.Second))
+	if delay > 30*time.Second {
+		return 30 * time.Second
+	}
+	return delay
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

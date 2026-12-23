@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -57,6 +58,21 @@ func TestSortTasksByDate(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got %v, want %v", got, want)
 		}
+	}
+}
+
+func TestExtractJSONObject(t *testing.T) {
+	got := extractJSONObject("```json\n{\"summary\":\"ok\",\"tasks\":[]}\n```")
+	if got != `{"summary":"ok","tasks":[]}` {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestRetryDelay(t *testing.T) {
+	err := fmt.Errorf("provider returned 429 Too Many Requests: Please try again in 19.702499999s.")
+	got := retryDelay(err)
+	if got < 20*time.Second || got > 21*time.Second {
+		t.Fatalf("got %s", got)
 	}
 }
 

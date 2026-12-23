@@ -6,7 +6,10 @@
 
 Нужен Go 1.22+ и ключ любого OpenAI-совместимого API. По умолчанию используется [Groq](https://console.groq.com/keys) — у него есть бесплатный тариф.
 
+Сначала соберите React-интерфейс, затем запустите сервер:
+
 ```sh
+cd web && npm install && npm run build && cd ..
 export LLM_API_KEY="..."
 # Необязательно: модель (по умолчанию openai/gpt-oss-120b)
 export LLM_MODEL="openai/gpt-oss-120b"
@@ -16,6 +19,8 @@ go run .
 ```
 
 Сервис слушает `:8080`; адрес можно изменить через `ADDR`. Веб-интерфейс открывается по адресу http://localhost:8080/.
+
+Для разработки фронтенда можно держать два процесса: `go run .` и `cd web && npm run dev`. Vite на http://localhost:5173 проксирует `/api` на Go.
 
 ## API
 
