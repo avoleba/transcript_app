@@ -75,7 +75,8 @@ type message struct {
 }
 type openAIResponse struct {
 	Choices []struct {
-		Message message `json:"message"`
+		FinishReason string  `json:"finish_reason"`
+		Message      message `json:"message"`
 	} `json:"choices"`
 }
 
@@ -164,26 +165,33 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 - deadline_date — срок в формате YYYY-MM-DD. Считай его от даты встречи, а не переноси прошедший день на следующий год.
 - Статус работы («готово 80%») сам по себе не задача, если никто не взялся это доделать. Обсуждение следующей встречи тоже не задача.
 - Не выдумывай задачи, людей и сроки.
+- Если задач много, формулируй description коротко, без повторения всего обсуждения.
 
 Если задач не обсуждали, верни пустой массив tasks. Верни строго JSON с полями summary (строка) и tasks (массив объектов description, assignee, deadline, deadline_date). Пиши по-русски.`
+	maxTokens := 3072
+	effort := "medium"
+	if len([]rune(transcript)) > 4000 {
+		// Long meetings need room for the JSON answer: reasoning tokens share max_tokens.
+		maxTokens = 4096
+		effort = "low"
+	}
 	payload := openAIRequest{
 		Model:          model,
 		Temperature:    0,
-		MaxTokens:      2048,
+		MaxTokens:      maxTokens,
 		ResponseFormat: meetingNotesSchema(),
 		Messages:       []message{{"system", prompt}, {"user", transcript}},
 	}
 	if strings.Contains(model, "gpt-oss") {
-		// gpt-oss is a reasoning model: thinking tokens count toward max_tokens.
-		// Low effort leaves room for the JSON answer and avoids empty completions.
-		payload.ReasoningEffort = "medium"
+		payload.ReasoningEffort = effort
 	}
 	content, err := completeJSON(ctx, key, baseURL, payload)
-	if err != nil && isJSONValidateError(err) {
-		content, err = completeJSON(ctx, key, baseURL, payload)
+	if err != nil && isRetryableModelError(err) {
+		retry := roomierPayload(payload)
+		content, err = completeJSON(ctx, key, baseURL, retry)
 	}
 	if err != nil && isJSONValidateError(err) {
-		fallback := payload
+		fallback := roomierPayload(payload)
 		fallback.ResponseFormat = map[string]string{"type": "json_object"}
 		content, err = completeJSON(ctx, key, baseURL, fallback)
 	}
@@ -191,14 +199,22 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 		if waitErr := waitForRetry(ctx, retryDelay(err)); waitErr != nil {
 			return response{}, waitErr
 		}
-		content, err = completeJSON(ctx, key, baseURL, payload)
+		content, err = completeJSON(ctx, key, baseURL, roomierPayload(payload))
 	}
 	if err != nil {
 		return response{}, err
 	}
 	var out response
 	if err = json.Unmarshal([]byte(extractJSONObject(content)), &out); err != nil {
-		return response{}, err
+		retry := roomierPayload(payload)
+		retry.ResponseFormat = map[string]string{"type": "json_object"}
+		content, retryErr := completeJSON(ctx, key, baseURL, retry)
+		if retryErr != nil {
+			return response{}, err
+		}
+		if err = json.Unmarshal([]byte(extractJSONObject(content)), &out); err != nil {
+			return response{}, err
+		}
 	}
 	if strings.TrimSpace(out.Summary) == "" {
 		return response{}, errors.New("model returned no summary")
@@ -275,7 +291,11 @@ func completeJSON(ctx context.Context, key, baseURL string, payload openAIReques
 	}
 	content := strings.TrimSpace(envelope.Choices[0].Message.Content)
 	if content == "" {
-		return "", errors.New("empty model response")
+		reason := strings.TrimSpace(envelope.Choices[0].FinishReason)
+		if reason == "" {
+			reason = "empty"
+		}
+		return "", fmt.Errorf("empty model response: %s", reason)
 	}
 	return content, nil
 }
@@ -283,6 +303,22 @@ func completeJSON(ctx context.Context, key, baseURL string, payload openAIReques
 func isJSONValidateError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "400") || strings.Contains(msg, "json_validate_failed")
+}
+
+func isRetryableModelError(err error) bool {
+	msg := err.Error()
+	return isJSONValidateError(err) || strings.Contains(msg, "empty model response")
+}
+
+func roomierPayload(payload openAIRequest) openAIRequest {
+	retry := payload
+	if retry.MaxTokens < 4096 {
+		retry.MaxTokens = 4096
+	}
+	if retry.ReasoningEffort != "" {
+		retry.ReasoningEffort = "low"
+	}
+	return retry
 }
 
 func extractJSONObject(s string) string {

@@ -84,6 +84,13 @@ func TestExtractJSONObject(t *testing.T) {
 	}
 }
 
+func TestRoomierPayload(t *testing.T) {
+	got := roomierPayload(openAIRequest{MaxTokens: 2048, ReasoningEffort: "medium"})
+	if got.MaxTokens != 4096 || got.ReasoningEffort != "low" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestRetryDelay(t *testing.T) {
 	err := fmt.Errorf("provider returned 429 Too Many Requests: Please try again in 19.702499999s.")
 	got := retryDelay(err)
