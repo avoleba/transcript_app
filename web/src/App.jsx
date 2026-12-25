@@ -4,12 +4,21 @@ import {
   WEEKDAYS,
   addMonths,
   formatLongDate,
+  formatShortDate,
   monthGrid,
   parseISODate,
   sameDay,
   startOfMonth,
   toISODate,
 } from "./dates.js";
+import {
+  formatHistoryTime,
+  historyPreview,
+  historyTaskLabel,
+  loadHistory,
+  makeHistoryEntry,
+  saveHistory,
+} from "./history.js";
 
 const PLACEHOLDER = "Иван: Давайте к пятнице подготовим отчёт.\nМария: Я возьму отчёт на себя.";
 const MAX_FILE_BYTES = 1_000_000;
@@ -22,7 +31,16 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
+  const [history, setHistory] = useState(() => loadHistory());
+  const [activeHistoryId, setActiveHistoryId] = useState(null);
   const fileInputRef = useRef(null);
+
+  function updateHistory(updater) {
+    setHistory((current) => {
+      const next = saveHistory(updater(current));
+      return next;
+    });
+  }
 
   async function loadFile(file) {
     if (!file) return;
@@ -79,7 +97,15 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Что-то пошло не так. Попробуйте ещё раз.");
-      setResult(data);
+      const entry = makeHistoryEntry({
+        transcript,
+        fileName,
+        summary: data.summary,
+        tasks: data.tasks || [],
+      });
+      updateHistory((current) => [entry, ...current.filter((item) => item.id !== entry.id)]);
+      setActiveHistoryId(entry.id);
+      setResult({ summary: entry.summary, tasks: entry.tasks });
     } catch (err) {
       setError(
         err.message === "Failed to fetch"
@@ -153,18 +179,94 @@ export default function App() {
         {error ? <div className="error">{error}</div> : null}
       </form>
 
-      {result ? <Results key={result.summary} data={result} /> : null}
+      {history.length ? (
+        <History
+          items={history}
+          activeId={activeHistoryId}
+          onOpen={(entry) => {
+            setTranscript(entry.transcript);
+            setFileName(entry.fileName);
+            setError("");
+            setActiveHistoryId(entry.id);
+            setResult({ summary: entry.summary, tasks: entry.tasks });
+          }}
+          onDelete={(id) => {
+            updateHistory((current) => current.filter((item) => item.id !== id));
+            if (activeHistoryId === id) setActiveHistoryId(null);
+          }}
+          onClear={() => {
+            updateHistory(() => []);
+            setActiveHistoryId(null);
+          }}
+        />
+      ) : null}
+
+      {result ? (
+        <Results
+          key={activeHistoryId || result.summary}
+          data={result}
+          onTasksChange={(tasks) => {
+            setResult((current) => (current ? { ...current, tasks } : current));
+            if (!activeHistoryId) return;
+            updateHistory((current) =>
+              current.map((item) => (item.id === activeHistoryId ? { ...item, tasks } : item)),
+            );
+          }}
+        />
+      ) : null}
     </main>
   );
 }
 
-function Results({ data }) {
-  const tasks = data.tasks || [];
+function History({ items, activeId, onOpen, onDelete, onClear }) {
+  return (
+    <article className="card history-card">
+      <div className="history-head">
+        <h2>История запросов</h2>
+        <button type="button" className="ghost history-clear" onClick={onClear}>
+          Очистить
+        </button>
+      </div>
+      <ul className="history-list">
+        {items.map((entry) => (
+          <li key={entry.id} className={entry.id === activeId ? "history-item active" : "history-item"}>
+            <button type="button" className="history-open" onClick={() => onOpen(entry)}>
+              <span className="history-meta">
+                <strong>{formatHistoryTime(entry.createdAt)}</strong>
+                <span>{historyTaskLabel(entry.tasks)}</span>
+                {entry.fileName ? <span>{entry.fileName}</span> : null}
+              </span>
+              <span className="history-preview">{historyPreview(entry)}</span>
+            </button>
+            <button
+              type="button"
+              className="ghost history-delete"
+              aria-label="Удалить из истории"
+              onClick={() => onDelete(entry.id)}
+            >
+              ×
+            </button>
+          </li>
+        ))}
+      </ul>
+    </article>
+  );
+}
+
+function Results({ data, onTasksChange }) {
+  const [tasks, setTasks] = useState(() =>
+    (data.tasks || []).map((task, index) => ({ ...task, id: task.id || `task-${index}` })),
+  );
   const dated = tasks.filter((task) => parseISODate(task.deadline_date));
   const undated = tasks.filter((task) => !parseISODate(task.deadline_date));
+  const showCalendar = useMemo(
+    () => (data.tasks || []).some((task) => parseISODate(task.deadline_date)),
+    [data],
+  );
   const initialMonth = useMemo(() => {
-    const first = dated
+    const first = (data.tasks || [])
       .map((task) => parseISODate(task.deadline_date))
+      .filter(Boolean)
       .sort((a, b) => a - b)[0];
     return startOfMonth(first || new Date());
   }, [data]);
@@ -176,6 +278,9 @@ function Results({ data }) {
       .sort((a, b) => a - b)[0];
     return first || new Date();
   });
+  const [drag, setDrag] = useState(null);
+  const dragRef = useRef(null);
+  const skipClickRef = useRef(false);
 
   const byDate = useMemo(() => {
     const map = new Map();
@@ -190,6 +295,94 @@ function Results({ data }) {
   const selectedKey = toISODate(selected);
   const selectedTasks = byDate.get(selectedKey) || [];
   const today = new Date();
+  const draggedTask = drag ? tasks.find((task) => task.id === drag.id) : null;
+
+  function moveTask(taskId, dateKey) {
+    const next = tasks.map((task) => {
+      if (task.id !== taskId) return task;
+      if (!dateKey) {
+        return { ...task, deadline: "", deadline_date: "" };
+      }
+      const date = parseISODate(dateKey);
+      return {
+        ...task,
+        deadline: date ? formatShortDate(date) : task.deadline,
+        deadline_date: dateKey,
+      };
+    });
+    setTasks(next);
+    if (onTasksChange) onTasksChange(next.map(serializeTask));
+    if (dateKey) {
+      const date = parseISODate(dateKey);
+      if (date) {
+        setSelected(date);
+        setMonth(startOfMonth(date));
+      }
+    }
+  }
+
+  function dropTargetFromPoint(x, y) {
+    const node = document.elementFromPoint(x, y);
+    if (!node) return null;
+    const day = node.closest("[data-date]");
+    if (day) return day.getAttribute("data-date");
+    if (node.closest("[data-undated]")) return "";
+    return null;
+  }
+
+  function onTaskPointerDown(event, taskId) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragRef.current = {
+      id: taskId,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+    };
+    window.addEventListener("pointermove", onTaskPointerMove);
+    window.addEventListener("pointerup", onTaskPointerUp);
+    window.addEventListener("pointercancel", onTaskPointerUp);
+  }
+
+  function onTaskPointerMove(event) {
+    const state = dragRef.current;
+    if (!state) return;
+    const distance = Math.hypot(event.clientX - state.startX, event.clientY - state.startY);
+    if (!state.active && distance < 6) return;
+    state.active = true;
+    skipClickRef.current = true;
+    setDrag({
+      id: state.id,
+      x: event.clientX,
+      y: event.clientY,
+      overKey: dropTargetFromPoint(event.clientX, event.clientY),
+    });
+  }
+
+  function onTaskPointerUp(event) {
+    const state = dragRef.current;
+    dragRef.current = null;
+    window.removeEventListener("pointermove", onTaskPointerMove);
+    window.removeEventListener("pointerup", onTaskPointerUp);
+    window.removeEventListener("pointercancel", onTaskPointerUp);
+    if (state && state.active) {
+      const target = dropTargetFromPoint(event.clientX, event.clientY);
+      if (target !== null) moveTask(state.id, target);
+    }
+    setDrag(null);
+    window.setTimeout(() => {
+      skipClickRef.current = false;
+    }, 0);
+  }
+
+  function selectDay(day) {
+    if (skipClickRef.current) return;
+    setSelected(day);
+    if (day.getMonth() !== month.getMonth() || day.getFullYear() !== month.getFullYear()) {
+      setMonth(startOfMonth(day));
+    }
+  }
 
   return (
     <section className="results">
@@ -198,10 +391,13 @@ function Results({ data }) {
         <p className="summary">{data.summary}</p>
       </article>
 
-      {dated.length ? (
+      {showCalendar ? (
         <article className="card calendar-card">
           <div className="calendar-head">
-            <h2>Календарь задач</h2>
+            <div>
+              <h2>Календарь задач</h2>
+              <p className="hint">Перетащите задачу на другой день, чтобы сменить срок.</p>
+            </div>
             <div className="month-nav">
               <button type="button" className="ghost" onClick={() => setMonth(addMonths(month, -1))} aria-label="Предыдущий месяц">
                 ‹
@@ -226,21 +422,27 @@ function Results({ data }) {
               const dayTasks = byDate.get(key) || [];
               const outside = day.getMonth() !== month.getMonth();
               return (
-                <button
-                  type="button"
+                <div
+                  role="button"
+                  tabIndex={0}
                   key={key}
+                  data-date={key}
                   className={[
                     "day",
                     outside ? "outside" : "",
                     sameDay(day, today) ? "today" : "",
                     sameDay(day, selected) ? "selected" : "",
                     dayTasks.length ? "has-tasks" : "",
+                    drag && drag.overKey === key ? "drop-hover" : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  onClick={() => {
-                    setSelected(day);
-                    if (outside) setMonth(startOfMonth(day));
+                  onClick={() => selectDay(day)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      selectDay(day);
+                    }
                   }}
                   aria-label={
                     dayTasks.length
@@ -250,13 +452,29 @@ function Results({ data }) {
                 >
                   <span className="day-num">{day.getDate()}</span>
                   <span className="day-tasks">
-                    {dayTasks.slice(0, 3).map((task, index) => (
-                      <em key={index} title={task.description}>{task.description}</em>
+                    {dayTasks.slice(0, 3).map((task) => (
+                      <em
+                        key={task.id}
+                        title={task.description}
+                        className={drag && drag.id === task.id ? "dragging" : ""}
+                        onPointerDown={(event) => onTaskPointerDown(event, task.id)}
+                      >
+                        {task.description}
+                      </em>
                     ))}
                     {dayTasks.length > 3 ? <em>+{dayTasks.length - 3}</em> : null}
                   </span>
-                  {dayTasks.length ? <span className="day-count">{dayTasks.length}</span> : null}
-                </button>
+                  {dayTasks.length ? (
+                    <span
+                      className="day-count"
+                      onPointerDown={(event) => {
+                        if (dayTasks.length === 1) onTaskPointerDown(event, dayTasks[0].id);
+                      }}
+                    >
+                      {dayTasks.length}
+                    </span>
+                  ) : null}
+                </div>
               );
             })}
           </div>
@@ -265,8 +483,13 @@ function Results({ data }) {
             <h3>{formatLongDate(selected)}</h3>
             {selectedTasks.length ? (
               <ul>
-                {selectedTasks.map((task, index) => (
-                  <TaskItem key={index} task={task} />
+                {selectedTasks.map((task) => (
+                  <TaskItem
+                    key={task.id}
+                    task={task}
+                    dragging={drag && drag.id === task.id}
+                    onPointerDown={(event) => onTaskPointerDown(event, task.id)}
+                  />
                 ))}
               </ul>
             ) : (
@@ -280,23 +503,54 @@ function Results({ data }) {
         </article>
       ) : null}
 
-      {undated.length ? (
-        <article className="card">
+      {showCalendar || undated.length ? (
+        <article
+          className={drag && drag.overKey === "" ? "card drop-hover" : "card"}
+          data-undated="true"
+        >
           <h2>Без срока</h2>
-          <ul>
-            {undated.map((task, index) => (
-              <TaskItem key={index} task={task} />
-            ))}
-          </ul>
+          {undated.length ? (
+            <ul>
+              {undated.map((task) => (
+                <TaskItem
+                  key={task.id}
+                  task={task}
+                  dragging={drag && drag.id === task.id}
+                  onPointerDown={(event) => onTaskPointerDown(event, task.id)}
+                />
+              ))}
+            </ul>
+          ) : (
+            <p className="empty">Перетащите задачу сюда, чтобы убрать срок.</p>
+          )}
         </article>
+      ) : null}
+
+      {draggedTask ? (
+        <div className="drag-preview" style={{ left: drag.x + 12, top: drag.y + 12 }}>
+          {draggedTask.description}
+        </div>
       ) : null}
     </section>
   );
 }
 
-function TaskItem({ task }) {
+function serializeTask(task) {
+  return {
+    id: task.id,
+    description: task.description,
+    assignee: task.assignee || "",
+    deadline: task.deadline || "",
+    deadline_date: task.deadline_date || "",
+  };
+}
+
+function TaskItem({ task, dragging, onPointerDown }) {
   return (
-    <li>
+    <li
+      className={dragging ? "task-draggable dragging" : "task-draggable"}
+      onPointerDown={onPointerDown}
+    >
       <div>{task.description}</div>
       <div className="meta">
         {task.assignee ? <span className="tag">{task.assignee}</span> : null}

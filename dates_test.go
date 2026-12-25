@@ -155,7 +155,7 @@ func TestNormalizeTaskDates(t *testing.T) {
 		{Description: "c", DeadlineDate: "2026-12-22"},
 		{Description: "d", Deadline: "к пятнице", DeadlineDate: "2026-12-24"},
 	}
-	normalizeTaskDates(tasks, now)
+	normalizeTaskDates(tasks, "", now)
 	if tasks[0].DeadlineDate != "2026-12-25" {
 		t.Errorf("friday: %s", tasks[0].DeadlineDate)
 	}
@@ -167,5 +167,30 @@ func TestNormalizeTaskDates(t *testing.T) {
 	}
 	if tasks[3].DeadlineDate != "2026-12-25" {
 		t.Errorf("friday phrase wins over wrong iso: %s", tasks[3].DeadlineDate)
+	}
+}
+
+func TestNormalizeTaskDatesFromTranscript(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) // Saturday after the named dates
+	transcript := `Анна: Обсудим запуск новой страницы регистрации. Сейчас готово примерно 80% макета.
+Илья: Я закончу мобильную версию к пятнице, 25 декабря.
+Мария: Хорошо. Я проверю тексты и отправлю правки до четверга, 24 декабря.
+Анна: После этого нужно провести тестирование.
+Илья: Начну в понедельник, когда будут готовы макет и тексты.
+Анна: Договорились. На следующей встрече посмотрим результаты.`
+	tasks := []Task{
+		{Description: "Завершить мобильную версию", Deadline: "к пятнице", DeadlineDate: "2027-01-01"},
+		{Description: "Проверить тексты и отправить правки", Deadline: "до четверга", DeadlineDate: "2026-12-31"},
+		{Description: "Провести тестирование", Deadline: "в понедельник"},
+	}
+	normalizeTaskDates(tasks, transcript, now)
+	if tasks[0].DeadlineDate != "2026-12-25" {
+		t.Errorf("friday from transcript: %s", tasks[0].DeadlineDate)
+	}
+	if tasks[1].DeadlineDate != "2026-12-24" {
+		t.Errorf("thursday from transcript: %s", tasks[1].DeadlineDate)
+	}
+	if tasks[2].DeadlineDate != "2026-12-28" {
+		t.Errorf("monday after ready dates: %s", tasks[2].DeadlineDate)
 	}
 }

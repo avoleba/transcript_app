@@ -52,6 +52,13 @@ export function formatLongDate(date) {
   });
 }
 
+export function formatShortDate(date) {
+  return date.toLocaleDateString("ru-RU", {
+    day: "numeric",
+    month: "long",
+  });
+}
+
 export function monthGrid(monthDate) {
   const first = startOfMonth(monthDate);
   const mondayOffset = (first.getDay() + 6) % 7;

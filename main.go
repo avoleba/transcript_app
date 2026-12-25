@@ -161,8 +161,8 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 - Не дублируй одну работу двумя пунктами: начало и выполнение одной задачи — это одна задача.
 - description — что нужно сделать, в инфинитиве и с заглавной буквы: «Подготовить макет», а не «подготовим макет» и не «Аня подготовит макет».
 - assignee указывай, если исполнитель назван по имени или если говорящий берёт задачу на себя: «я сделаю», «обновлю», «проверю», «закончу», «могу начать», «возьму». Тогда assignee — имя этого говорящего из реплики. Если исполнитель неясен, поле не заполняй.
-- deadline указывай, если срок назван явно или его можно понять из договорённости: «к пятнице», «до четверга», «в понедельник, когда будут готовы макет и тексты». Фразы вроде «без срока» значат, что deadline и deadline_date заполнять не нужно.
-- deadline_date — срок в формате YYYY-MM-DD. Считай его от даты встречи, а не переноси прошедший день на следующий год.
+- deadline указывай, если срок назван явно или его можно понять из договорённости: «к пятнице», «до четверга», «в понедельник, когда будут готовы макет и тексты». Если рядом названа календарная дата, сохрани её целиком: «к пятнице, 25 декабря», а не только «к пятнице». Фразы вроде «без срока» значат, что deadline и deadline_date заполнять не нужно.
+- deadline_date — срок в формате YYYY-MM-DD. Считай его от даты встречи, а не переноси прошедший день на следующий год. Если названы и день недели, и число, бери это число.
 - Статус работы («готово 80%») сам по себе не задача, если никто не взялся это доделать. Обсуждение следующей встречи тоже не задача.
 - Не выдумывай задачи, людей и сроки.
 - Если задач много, формулируй description коротко, без повторения всего обсуждения.
@@ -222,7 +222,7 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 	if out.Tasks == nil {
 		out.Tasks = []Task{}
 	}
-	normalizeTaskDates(out.Tasks, ref)
+	normalizeTaskDates(out.Tasks, transcript, ref)
 	out.Tasks = collapseDuplicateTasks(out.Tasks)
 	sortTasksByDate(out.Tasks)
 	return out, nil
@@ -396,23 +396,107 @@ func nowMoscow() time.Time {
 	return time.Now().In(loc)
 }
 
-func normalizeTaskDates(tasks []Task, now time.Time) {
+func normalizeTaskDates(tasks []Task, transcript string, now time.Time) {
+	hints := weekdayDateHints(transcript, now)
+	latest := latestTranscriptDate(transcript, now)
 	for i := range tasks {
-		// Prefer the phrase from the transcript: the model can invent a wrong ISO date.
-		if d, ok := parseDeadline(string(tasks[i].Deadline), now); ok {
+		phrase := string(tasks[i].Deadline)
+		// Prefer the phrase from the meeting: the model can invent a wrong ISO date
+		// or shorten "к пятнице, 25 декабря" to "к пятнице".
+		if d, ok := resolveDeadline(phrase, transcript, hints, latest, now); ok {
 			tasks[i].DeadlineDate = flexString(d.Format("2006-01-02"))
 			continue
 		}
 		if d, ok := parseISODate(string(tasks[i].DeadlineDate)); ok {
+			if hint, found := hints[d.Weekday()]; found && phrase == "" {
+				d = hint
+			}
 			tasks[i].DeadlineDate = flexString(d.Format("2006-01-02"))
 			continue
 		}
-		if d, ok := parseDeadline(string(tasks[i].DeadlineDate), now); ok {
+		if d, ok := resolveDeadline(string(tasks[i].DeadlineDate), transcript, hints, latest, now); ok {
 			tasks[i].DeadlineDate = flexString(d.Format("2006-01-02"))
 			continue
 		}
 		tasks[i].DeadlineDate = ""
 	}
+}
+
+func resolveDeadline(phrase, transcript string, hints map[time.Weekday]time.Time, latest time.Time, now time.Time) (time.Time, bool) {
+	phrase = strings.TrimSpace(phrase)
+	if phrase == "" {
+		return time.Time{}, false
+	}
+	lower := strings.ToLower(phrase)
+	if d, hasDate := parseCalendarDate(lower, truncateDay(now)); hasDate {
+		if wd, hasWeekday := weekdayFromPhrase(lower); hasWeekday && d.Weekday() != wd {
+			return nextWeekday(truncateDay(now), wd, strings.Contains(lower, "следующ")), true
+		}
+		return d, true
+	}
+	if wd, hasWeekday := weekdayFromPhrase(lower); hasWeekday {
+		if hint, ok := hints[wd]; ok {
+			return hint, true
+		}
+		if !latest.IsZero() && weekdayDependsOnReady(wd, phrase, transcript) {
+			return nextWeekday(latest, wd, false), true
+		}
+	}
+	return parseDeadline(phrase, now)
+}
+
+func weekdayDateHints(transcript string, now time.Time) map[time.Weekday]time.Time {
+	hints := map[time.Weekday]time.Time{}
+	today := truncateDay(now)
+	for _, line := range strings.Split(transcript, "\n") {
+		lower := strings.ToLower(line)
+		wd, hasWeekday := weekdayFromPhrase(lower)
+		date, hasDate := parseCalendarDate(lower, today)
+		if hasWeekday && hasDate && date.Weekday() == wd {
+			hints[wd] = date
+		}
+	}
+	return hints
+}
+
+func latestTranscriptDate(transcript string, now time.Time) time.Time {
+	today := truncateDay(now)
+	latest := time.Time{}
+	for _, line := range strings.Split(transcript, "\n") {
+		date, ok := parseCalendarDate(strings.ToLower(line), today)
+		if !ok {
+			continue
+		}
+		if latest.IsZero() || date.After(latest) {
+			latest = date
+		}
+	}
+	return latest
+}
+
+func weekdayDependsOnReady(wd time.Weekday, phrase, transcript string) bool {
+	text := strings.ToLower(phrase + "\n" + transcript)
+	if !strings.Contains(text, "когда будут") && !strings.Contains(text, "когда готов") && !strings.Contains(text, "после этого") {
+		return false
+	}
+	if found, ok := weekdayFromPhrase(strings.ToLower(phrase)); ok && found == wd {
+		return strings.Contains(strings.ToLower(phrase), "когда") || strings.Contains(strings.ToLower(phrase), "после") || transcriptWeekdayDepends(wd, transcript)
+	}
+	return transcriptWeekdayDepends(wd, transcript)
+}
+
+func transcriptWeekdayDepends(wd time.Weekday, transcript string) bool {
+	for _, line := range strings.Split(transcript, "\n") {
+		lower := strings.ToLower(line)
+		found, ok := weekdayFromPhrase(lower)
+		if !ok || found != wd {
+			continue
+		}
+		if strings.Contains(lower, "когда будут") || strings.Contains(lower, "когда готов") || strings.Contains(lower, "после") {
+			return true
+		}
+	}
+	return false
 }
 
 func collapseDuplicateTasks(tasks []Task) []Task {
