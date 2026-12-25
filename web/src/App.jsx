@@ -198,87 +198,87 @@ function Results({ data }) {
         <p className="summary">{data.summary}</p>
       </article>
 
-      <article className="card calendar-card">
-        <div className="calendar-head">
-          <h2>Календарь задач</h2>
-          <div className="month-nav">
-            <button type="button" className="ghost" onClick={() => setMonth(addMonths(month, -1))} aria-label="Предыдущий месяц">
-              ‹
-            </button>
-            <strong>
-              {MONTHS[month.getMonth()]} {month.getFullYear()}
-            </strong>
-            <button type="button" className="ghost" onClick={() => setMonth(addMonths(month, 1))} aria-label="Следующий месяц">
-              ›
-            </button>
+      {dated.length ? (
+        <article className="card calendar-card">
+          <div className="calendar-head">
+            <h2>Календарь задач</h2>
+            <div className="month-nav">
+              <button type="button" className="ghost" onClick={() => setMonth(addMonths(month, -1))} aria-label="Предыдущий месяц">
+                ‹
+              </button>
+              <strong>
+                {MONTHS[month.getMonth()]} {month.getFullYear()}
+              </strong>
+              <button type="button" className="ghost" onClick={() => setMonth(addMonths(month, 1))} aria-label="Следующий месяц">
+                ›
+              </button>
+            </div>
           </div>
-        </div>
 
-        {tasks.length === 0 ? (
+          <div className="weekdays">
+            {WEEKDAYS.map((day) => (
+              <span key={day}>{day}</span>
+            ))}
+          </div>
+          <div className="grid">
+            {monthGrid(month).map((day) => {
+              const key = toISODate(day);
+              const dayTasks = byDate.get(key) || [];
+              const outside = day.getMonth() !== month.getMonth();
+              return (
+                <button
+                  type="button"
+                  key={key}
+                  className={[
+                    "day",
+                    outside ? "outside" : "",
+                    sameDay(day, today) ? "today" : "",
+                    sameDay(day, selected) ? "selected" : "",
+                    dayTasks.length ? "has-tasks" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  onClick={() => {
+                    setSelected(day);
+                    if (outside) setMonth(startOfMonth(day));
+                  }}
+                  aria-label={
+                    dayTasks.length
+                      ? `${day.getDate()}, ${dayTasks.map((task) => task.description).join("; ")}`
+                      : String(day.getDate())
+                  }
+                >
+                  <span className="day-num">{day.getDate()}</span>
+                  <span className="day-tasks">
+                    {dayTasks.slice(0, 3).map((task, index) => (
+                      <em key={index} title={task.description}>{task.description}</em>
+                    ))}
+                    {dayTasks.length > 3 ? <em>+{dayTasks.length - 3}</em> : null}
+                  </span>
+                  {dayTasks.length ? <span className="day-count">{dayTasks.length}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="day-panel">
+            <h3>{formatLongDate(selected)}</h3>
+            {selectedTasks.length ? (
+              <ul>
+                {selectedTasks.map((task, index) => (
+                  <TaskItem key={index} task={task} />
+                ))}
+              </ul>
+            ) : (
+              <p className="empty">На этот день задач нет.</p>
+            )}
+          </div>
+        </article>
+      ) : tasks.length === 0 ? (
+        <article className="card">
           <p className="empty">Задач не обсуждали.</p>
-        ) : (
-          <>
-            <div className="weekdays">
-              {WEEKDAYS.map((day) => (
-                <span key={day}>{day}</span>
-              ))}
-            </div>
-            <div className="grid">
-              {monthGrid(month).map((day) => {
-                const key = toISODate(day);
-                const dayTasks = byDate.get(key) || [];
-                const outside = day.getMonth() !== month.getMonth();
-                return (
-                  <button
-                    type="button"
-                    key={key}
-                    className={[
-                      "day",
-                      outside ? "outside" : "",
-                      sameDay(day, today) ? "today" : "",
-                      sameDay(day, selected) ? "selected" : "",
-                      dayTasks.length ? "has-tasks" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    onClick={() => {
-                      setSelected(day);
-                      if (outside) setMonth(startOfMonth(day));
-                    }}
-                    aria-label={
-                      dayTasks.length
-                        ? `${day.getDate()}, ${dayTasks.map((task) => task.description).join("; ")}`
-                        : String(day.getDate())
-                    }
-                  >
-                    <span className="day-num">{day.getDate()}</span>
-                    <span className="day-tasks">
-                      {dayTasks.slice(0, 3).map((task, index) => (
-                        <em key={index} title={task.description}>{task.description}</em>
-                      ))}
-                      {dayTasks.length > 3 ? <em>+{dayTasks.length - 3}</em> : null}
-                    </span>
-                    {dayTasks.length ? <span className="day-count">{dayTasks.length}</span> : null}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="day-panel">
-              <h3>{formatLongDate(selected)}</h3>
-              {selectedTasks.length ? (
-                <ul>
-                  {selectedTasks.map((task, index) => (
-                    <TaskItem key={index} task={task} />
-                  ))}
-                </ul>
-              ) : (
-                <p className="empty">На этот день задач нет.</p>
-              )}
-            </div>
-          </>
-        )}
-      </article>
+        </article>
+      ) : null}
 
       {undated.length ? (
         <article className="card">
