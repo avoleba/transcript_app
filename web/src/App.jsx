@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   MONTHS,
   WEEKDAYS,
@@ -12,12 +12,59 @@ import {
 } from "./dates.js";
 
 const PLACEHOLDER = "Иван: Давайте к пятнице подготовим отчёт.\nМария: Я возьму отчёт на себя.";
+const MAX_FILE_BYTES = 1_000_000;
+const TEXT_EXTENSIONS = [".txt", ".md", ".markdown", ".vtt", ".srt", ".csv"];
 
 export default function App() {
   const [transcript, setTranscript] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
+  const fileInputRef = useRef(null);
+
+  async function loadFile(file) {
+    if (!file) return;
+    setError("");
+    if (!isSupportedTranscriptFile(file)) {
+      setError("Нужен текстовый файл: TXT, MD, VTT, SRT или CSV.");
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setError("Файл слишком большой. Максимум 1 МБ.");
+      return;
+    }
+    try {
+      const raw = await file.text();
+      if (raw.includes("\u0000")) {
+        setError("Нужен текстовый файл: TXT, MD, VTT, SRT или CSV.");
+        return;
+      }
+      const text = normalizeTranscript(file.name, raw);
+      if (!text.trim()) {
+        setError("В файле нет текста.");
+        return;
+      }
+      setTranscript(text);
+      setFileName(file.name);
+    } catch {
+      setError("Не удалось прочитать файл. Попробуйте другой.");
+    }
+  }
+
+  function onFileChange(event) {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = "";
+    loadFile(file);
+  }
+
+  function onDrop(event) {
+    event.preventDefault();
+    setDragging(false);
+    const file = event.dataTransfer.files && event.dataTransfer.files[0];
+    loadFile(file);
+  }
 
   async function onSubmit(event) {
     event.preventDefault();
@@ -47,15 +94,56 @@ export default function App() {
   return (
     <main>
       <h1>Итоги встречи</h1>
-      <p className="subtitle">Вставьте расшифровку — получите резюме и календарь задач.</p>
+      <p className="subtitle">Вставьте расшифровку или загрузите файл — получите резюме и календарь задач.</p>
 
-      <form className="card" onSubmit={onSubmit}>
+      <form
+        className={dragging ? "card drop-target" : "card"}
+        onSubmit={onSubmit}
+        onDragEnter={(event) => {
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+        }}
+        onDrop={onDrop}
+      >
         <textarea
           value={transcript}
-          onChange={(event) => setTranscript(event.target.value)}
+          onChange={(event) => {
+            setTranscript(event.target.value);
+            if (fileName) setFileName("");
+            if (error) setError("");
+          }}
           placeholder={PLACEHOLDER}
           required
         />
+        <div className="upload-row">
+          <input
+            ref={fileInputRef}
+            className="file-input"
+            type="file"
+            accept=".txt,.md,.markdown,.vtt,.srt,.csv,text/plain,text/markdown,text/vtt"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={onFileChange}
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => fileInputRef.current && fileInputRef.current.click()}
+            disabled={loading}
+          >
+            Загрузить файл
+          </button>
+          <span className="hint">
+            {fileName ? `Загружен файл: ${fileName}` : "TXT, MD, VTT, SRT или CSV, до 1 МБ. Можно перетащить файл сюда."}
+          </span>
+        </div>
         <div className="actions">
           <button type="submit" disabled={loading}>
             Подвести итоги
@@ -216,4 +304,41 @@ function TaskItem({ task }) {
       </div>
     </li>
   );
+}
+
+function isSupportedTranscriptFile(file) {
+  const name = (file.name || "").toLowerCase();
+  if (TEXT_EXTENSIONS.some((ext) => name.endsWith(ext))) return true;
+  return (file.type || "").startsWith("text/");
+}
+
+function normalizeTranscript(name, text) {
+  const cleaned = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".vtt") || lower.endsWith(".srt")) return stripCaptions(cleaned);
+  return cleaned;
+}
+
+function stripCaptions(text) {
+  return text
+    .split("\n")
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return true;
+      if (/^WEBVTT\b/i.test(trimmed)) return false;
+      if (/^(NOTE|STYLE|REGION)\b/i.test(trimmed)) return false;
+      if (/^\d+$/.test(trimmed)) return false;
+      if (/^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s+-->\s+\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}/.test(trimmed)) {
+        return false;
+      }
+      return true;
+    })
+    .map((line) => {
+      const voice = line.match(/^<v(?:\.[^>\s]+)?\s+([^>]+)>(.*)$/i);
+      if (voice) return `${voice[1].trim()}: ${voice[2].replace(/<\/?[^>]+>/g, "").trim()}`;
+      return line.replace(/<\/?[^>]+>/g, "");
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }

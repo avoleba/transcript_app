@@ -54,6 +54,32 @@ textarea {
 
 textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 
+.card.drop-target {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: #f7f8ff;
+}
+
+.upload-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-top: 12px;
+}
+
+.file-input {
+  display: none;
+}
+
+button.secondary {
+  background: #eef0ff;
+  color: #2a3eb1;
+}
+
+button.secondary:hover { background: #e0e4ff; }
+button.secondary:disabled { cursor: default; }
+
 .actions { display: flex; align-items: center; gap: 14px; margin-top: 14px; }
 
 button {
