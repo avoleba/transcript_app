@@ -25,6 +25,8 @@ func TestParseDeadline(t *testing.T) {
 		{"к концу месяца", "2026-12-31"},
 		{"следующая пятница", "2026-12-25"},
 		{"когда-нибудь", ""},
+		{"24 декабря", "2026-12-24"},
+		{"5 января", "2027-01-05"},
 	}
 	for _, c := range cases {
 		got, ok := parseDeadline(c.in, now)
@@ -41,6 +43,20 @@ func TestParseDeadline(t *testing.T) {
 		if got.Format("2006-01-02") != c.want {
 			t.Errorf("%q: got %s, want %s", c.in, got.Format("2006-01-02"), c.want)
 		}
+	}
+}
+
+func TestCollapseDuplicateTasks(t *testing.T) {
+	tasks := collapseDuplicateTasks([]Task{
+		{Description: "Начать тестирование", Assignee: "Илья", Deadline: "в понедельник", DeadlineDate: "2026-12-28"},
+		{Description: "Провести тестирование"},
+		{Description: "Завершить мобильную версию", Assignee: "Илья"},
+	})
+	if len(tasks) != 2 {
+		t.Fatalf("got %d tasks: %+v", len(tasks), tasks)
+	}
+	if tasks[0].Description != "Провести тестирование" || tasks[0].Assignee != "Илья" || tasks[0].DeadlineDate != "2026-12-28" {
+		t.Fatalf("merged testing task: %+v", tasks[0])
 	}
 }
 
@@ -83,6 +99,44 @@ func TestTaskUnmarshalBoolDeadline(t *testing.T) {
 	}
 	if task.Deadline != "" || task.Assignee != "" {
 		t.Fatalf("got deadline=%q assignee=%q", task.Deadline, task.Assignee)
+	}
+}
+
+func TestParseDeadlinePastDayThisYear(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	got, ok := parseDeadline("24 декабря", now)
+	if !ok || got.Format("2006-01-02") != "2026-12-24" {
+		t.Fatalf("got %v %v", got, ok)
+	}
+}
+
+func TestParseDeadlineWeekdayDateConflict(t *testing.T) {
+	meeting := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC) // Tuesday
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"к пятнице, 25 декабря", "2026-12-25"},
+		{"до четверга, 24 декабря", "2026-12-24"},
+		{"в понедельник, 23 декабря", "2026-12-28"},
+	}
+	for _, c := range cases {
+		got, ok := parseDeadline(c.in, meeting)
+		if !ok || got.Format("2006-01-02") != c.want {
+			t.Errorf("%q: got %v %v, want %s", c.in, got, ok, c.want)
+		}
+	}
+}
+
+func TestReferenceDate(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	got := referenceDate("Встреча команды продукта — 22 декабря\nАнна: привет", now)
+	if got.Format("2006-01-02") != "2026-12-22" {
+		t.Fatalf("got %s", got.Format("2006-01-02"))
+	}
+	got = referenceDate("Иван: сделаем к пятнице", now)
+	if got.Format("2006-01-02") != "2026-12-25" {
+		t.Fatalf("weekday should not become meeting date, got %s", got.Format("2006-01-02"))
 	}
 }
 

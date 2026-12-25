@@ -148,14 +148,21 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 	if baseURL == "" {
 		baseURL = "https://api.groq.com/openai/v1"
 	}
-	today := nowMoscow().Format("2006-01-02")
-	prompt := `Сегодняшняя дата: ` + today + `. Подготовь краткое резюме встречи и список конкретных задач. Используй только сведения из расшифровки.
+	now := nowMoscow()
+	ref := referenceDate(transcript, now)
+	today := now.Format("2006-01-02")
+	prompt := `Сегодняшняя дата: ` + today + `. Дата встречи: ` + ref.Format("2006-01-02") + `. Подготовь краткое резюме встречи и полный список конкретных задач. Используй только сведения из расшифровки.
 
 Правила:
+- Включай каждую договорённость о работе: обещание («я закончу», «проверю»), поручение («нужно провести») и предложение взять задачу («могу начать»). Не пропускай задачу только потому, что у неё нет исполнителя или срок зависит от другой задачи.
+- Если один участник называет работу, а другой соглашается её сделать, это одна задача: description — сама работа, assignee — тот, кто взялся, deadline — названный срок. Не заменяй конкретную работу общей фразой вроде «Начать работу».
+- Разные действия оформляй отдельными задачами. Не склеивай работу разных людей. Связанные шаги одного человека по одной цели можно оставить одной задачей: «Проверить тексты и отправить правки».
+- Не дублируй одну работу двумя пунктами: начало и выполнение одной задачи — это одна задача.
 - description — что нужно сделать, в инфинитиве и с заглавной буквы: «Подготовить макет», а не «подготовим макет» и не «Аня подготовит макет».
-- assignee указывай, если исполнитель назван по имени или если говорящий берёт задачу на себя: «я сделаю», «обновлю», «подготовим», «возьму». Тогда assignee — имя этого говорящего из реплики. Если исполнитель неясен, поле не заполняй.
-- deadline указывай только если срок назван. Фразы вроде «без срока» значат, что deadline и deadline_date заполнять не нужно.
-- deadline_date — срок в формате YYYY-MM-DD, если его можно вычислить от сегодняшней даты.
+- assignee указывай, если исполнитель назван по имени или если говорящий берёт задачу на себя: «я сделаю», «обновлю», «проверю», «закончу», «могу начать», «возьму». Тогда assignee — имя этого говорящего из реплики. Если исполнитель неясен, поле не заполняй.
+- deadline указывай, если срок назван явно или его можно понять из договорённости: «к пятнице», «до четверга», «в понедельник, когда будут готовы макет и тексты». Фразы вроде «без срока» значат, что deadline и deadline_date заполнять не нужно.
+- deadline_date — срок в формате YYYY-MM-DD. Считай его от даты встречи, а не переноси прошедший день на следующий год.
+- Статус работы («готово 80%») сам по себе не задача, если никто не взялся это доделать. Обсуждение следующей встречи тоже не задача.
 - Не выдумывай задачи, людей и сроки.
 
 Если задач не обсуждали, верни пустой массив tasks. Верни строго JSON с полями summary (строка) и tasks (массив объектов description, assignee, deadline, deadline_date). Пиши по-русски.`
@@ -169,7 +176,7 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 	if strings.Contains(model, "gpt-oss") {
 		// gpt-oss is a reasoning model: thinking tokens count toward max_tokens.
 		// Low effort leaves room for the JSON answer and avoids empty completions.
-		payload.ReasoningEffort = "low"
+		payload.ReasoningEffort = "medium"
 	}
 	content, err := completeJSON(ctx, key, baseURL, payload)
 	if err != nil && isJSONValidateError(err) {
@@ -199,8 +206,8 @@ func generate(ctx context.Context, key, transcript string) (response, error) {
 	if out.Tasks == nil {
 		out.Tasks = []Task{}
 	}
-	now := nowMoscow()
-	normalizeTaskDates(out.Tasks, now)
+	normalizeTaskDates(out.Tasks, ref)
+	out.Tasks = collapseDuplicateTasks(out.Tasks)
 	sortTasksByDate(out.Tasks)
 	return out, nil
 }
@@ -372,6 +379,51 @@ func normalizeTaskDates(tasks []Task, now time.Time) {
 	}
 }
 
+func collapseDuplicateTasks(tasks []Task) []Task {
+	out := make([]Task, 0, len(tasks))
+	index := map[string]int{}
+	for _, task := range tasks {
+		key := duplicateTaskKey(task.Description)
+		if key == "" {
+			out = append(out, task)
+			continue
+		}
+		if i, ok := index[key]; ok {
+			out[i] = mergeTasks(out[i], task)
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, task)
+	}
+	return out
+}
+
+func duplicateTaskKey(description string) string {
+	s := strings.ToLower(strings.TrimSpace(description))
+	for _, prefix := range []string{"начать ", "провести ", "выполнить ", "сделать "} {
+		s = strings.TrimPrefix(s, prefix)
+	}
+	return strings.TrimSpace(s)
+}
+
+func mergeTasks(keep, extra Task) Task {
+	keepDesc := strings.ToLower(strings.TrimSpace(keep.Description))
+	extraDesc := strings.ToLower(strings.TrimSpace(extra.Description))
+	if strings.HasPrefix(keepDesc, "начать ") && !strings.HasPrefix(extraDesc, "начать ") {
+		keep.Description = extra.Description
+	}
+	if keep.Assignee == "" {
+		keep.Assignee = extra.Assignee
+	}
+	if keep.Deadline == "" {
+		keep.Deadline = extra.Deadline
+	}
+	if keep.DeadlineDate == "" {
+		keep.DeadlineDate = extra.DeadlineDate
+	}
+	return keep
+}
+
 func sortTasksByDate(tasks []Task) {
 	sort.SliceStable(tasks, func(i, j int) bool {
 		a, b := tasks[i].DeadlineDate, tasks[j].DeadlineDate
@@ -444,43 +496,13 @@ func parseDeadline(s string, now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	today := truncateDay(now)
-
-	if m := reISO.FindStringSubmatch(s); m != nil {
-		return parseISODate(m[1])
+	date, hasDate := parseCalendarDate(s, today)
+	weekday, hasWeekday := weekdayFromPhrase(s)
+	if hasDate && hasWeekday && date.Weekday() != weekday {
+		return nextWeekday(today, weekday, strings.Contains(s, "следующ")), true
 	}
-	if m := reNumeric.FindStringSubmatch(s); m != nil {
-		day, _ := strconv.Atoi(m[1])
-		month, _ := strconv.Atoi(m[2])
-		year := today.Year()
-		if m[3] != "" {
-			year, _ = strconv.Atoi(m[3])
-			if year < 100 {
-				year += 2000
-			}
-		}
-		if t, ok := makeDate(year, time.Month(month), day); ok {
-			if m[3] == "" && t.Before(today) {
-				t = t.AddDate(1, 0, 0)
-			}
-			return t, true
-		}
-	}
-	if m := reDayMonth.FindStringSubmatch(s); m != nil {
-		day, _ := strconv.Atoi(m[1])
-		month, ok := monthFromRussian(m[2])
-		if !ok {
-			return time.Time{}, false
-		}
-		year := today.Year()
-		if m[3] != "" {
-			year, _ = strconv.Atoi(m[3])
-		}
-		if t, ok := makeDate(year, month, day); ok {
-			if m[3] == "" && t.Before(today) {
-				t = t.AddDate(1, 0, 0)
-			}
-			return t, true
-		}
+	if hasDate {
+		return date, true
 	}
 
 	switch {
@@ -529,6 +551,14 @@ func monthFromRussian(word string) (time.Month, bool) {
 	return 0, false
 }
 
+func weekdayFromPhrase(s string) (time.Weekday, bool) {
+	m := reWeekday.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	return weekdayFromRussian(m[1])
+}
+
 func weekdayFromRussian(word string) (time.Weekday, bool) {
 	word = strings.ToLower(word)
 	for _, item := range russianWeekdays {
@@ -560,6 +590,76 @@ func endOfWeek(today time.Time) time.Time {
 func endOfMonth(today time.Time) time.Time {
 	firstNext := time.Date(today.Year(), today.Month()+1, 1, 0, 0, 0, 0, today.Location())
 	return firstNext.AddDate(0, 0, -1)
+}
+
+func referenceDate(transcript string, now time.Time) time.Time {
+	today := truncateDay(now)
+	firstLine := strings.TrimSpace(strings.Split(transcript, "\n")[0])
+	if firstLine == "" {
+		return today
+	}
+	if d, ok := parseCalendarDate(firstLine, today); ok {
+		return d
+	}
+	return today
+}
+
+func parseCalendarDate(s string, today time.Time) (time.Time, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return time.Time{}, false
+	}
+	if m := reISO.FindStringSubmatch(s); m != nil {
+		return parseISODate(m[1])
+	}
+	if m := reNumeric.FindStringSubmatch(s); m != nil {
+		day, _ := strconv.Atoi(m[1])
+		month, _ := strconv.Atoi(m[2])
+		if m[3] == "" {
+			return nearestDate(today, time.Month(month), day)
+		}
+		year, _ := strconv.Atoi(m[3])
+		if year < 100 {
+			year += 2000
+		}
+		return makeDate(year, time.Month(month), day)
+	}
+	if m := reDayMonth.FindStringSubmatch(s); m != nil {
+		day, _ := strconv.Atoi(m[1])
+		month, ok := monthFromRussian(m[2])
+		if !ok {
+			return time.Time{}, false
+		}
+		if m[3] != "" {
+			year, _ := strconv.Atoi(m[3])
+			return makeDate(year, month, day)
+		}
+		return nearestDate(today, month, day)
+	}
+	return time.Time{}, false
+}
+
+func nearestDate(today time.Time, month time.Month, day int) (time.Time, bool) {
+	best := time.Time{}
+	bestAbs := -1
+	for _, year := range []int{today.Year() - 1, today.Year(), today.Year() + 1} {
+		t, ok := makeDate(year, month, day)
+		if !ok {
+			continue
+		}
+		diff := int(t.Sub(today).Hours() / 24)
+		if diff < 0 {
+			diff = -diff
+		}
+		if bestAbs < 0 || diff < bestAbs || (diff == bestAbs && !t.Before(today)) {
+			best = t
+			bestAbs = diff
+		}
+	}
+	if bestAbs < 0 {
+		return time.Time{}, false
+	}
+	return best, true
 }
 
 func makeDate(year int, month time.Month, day int) (time.Time, bool) {
