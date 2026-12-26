@@ -19,6 +19,13 @@ import {
   makeHistoryEntry,
   saveHistory,
 } from "./history.js";
+import {
+  buildCalendarICS,
+  buildSummaryText,
+  downloadTextFile,
+  googleCalendarImportURL,
+  meetingFilename,
+} from "./export.js";
 
 const PLACEHOLDER = "Иван: Давайте к пятнице подготовим отчёт.\nМария: Я возьму отчёт на себя.";
 const MAX_FILE_BYTES = 1_000_000;
@@ -296,6 +303,31 @@ function Results({ data, onTasksChange }) {
   const selectedTasks = byDate.get(selectedKey) || [];
   const today = new Date();
   const draggedTask = drag ? tasks.find((task) => task.id === drag.id) : null;
+  const [exportHint, setExportHint] = useState("");
+
+  function downloadSummary() {
+    downloadTextFile(
+      meetingFilename("itogi-vstrechi", "txt"),
+      buildSummaryText(data.summary, tasks),
+      "text/plain;charset=utf-8",
+    );
+    setExportHint("Резюме скачано.");
+  }
+
+  function downloadCalendar() {
+    downloadTextFile(
+      meetingFilename("kalendar-zadach", "ics"),
+      buildCalendarICS(data.summary, tasks),
+      "text/calendar;charset=utf-8",
+    );
+    setExportHint("Календарь скачан. Его можно открыть в Google Календаре, Apple Calendar или Outlook.");
+  }
+
+  function exportToGoogleCalendar() {
+    downloadCalendar();
+    window.open(googleCalendarImportURL(), "_blank", "noopener,noreferrer");
+    setExportHint("Файл календаря скачан. В Google Календаре откройте Настройки → Импорт и выберите этот файл.");
+  }
 
   function moveTask(taskId, dateKey) {
     const next = tasks.map((task) => {
@@ -386,6 +418,24 @@ function Results({ data, onTasksChange }) {
 
   return (
     <section className="results">
+      <article className="card export-card">
+        <h2>Скачать и экспортировать</h2>
+        <div className="export-actions">
+          <button type="button" className="secondary" onClick={downloadSummary}>
+            Скачать резюме
+          </button>
+          <button type="button" className="secondary" onClick={downloadCalendar} disabled={!dated.length}>
+            Скачать календарь
+          </button>
+          <button type="button" onClick={exportToGoogleCalendar} disabled={!dated.length}>
+            В Google Календарь
+          </button>
+        </div>
+        <p className="hint">
+          {exportHint || "Календарь сохраняется в формате ICS: его можно импортировать в Google Календарь и другие календари."}
+        </p>
+      </article>
+
       <article className="card">
         <h2>Резюме</h2>
         <p className="summary">{data.summary}</p>
