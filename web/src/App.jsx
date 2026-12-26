@@ -126,8 +126,11 @@ export default function App() {
 
   return (
     <main>
-      <h1>Итоги встречи</h1>
-      <p className="subtitle">Вставьте расшифровку или загрузите файл — получите резюме и календарь задач.</p>
+      <header className="hero">
+        <p className="eyebrow">После встречи</p>
+        <h1>Итоги встречи</h1>
+        <p className="subtitle">Вставьте расшифровку или загрузите файл — получите резюме и календарь задач.</p>
+      </header>
 
       <form
         className={dragging ? "card drop-target" : "card"}
